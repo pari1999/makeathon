@@ -23,10 +23,13 @@ import rasterio
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from pyproj import Transformer
 from rasterio.features import geometry_mask
 from rasterio.warp import Resampling, reproject
 from scipy.ndimage import binary_closing
-from sklearn.metrics import f1_score, precision_score, recall_score
+from shapely.geometry import mapping, shape
+from shapely.ops import transform as shapely_transform
+from sklearn.metrics import f1_score, fbeta_score, precision_score, recall_score
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
@@ -381,7 +384,7 @@ class Phase2MLP(nn.Module):
 # ── Training ───────────────────────────────────────────────────────────────────
 
 def _sweep_threshold(probs: np.ndarray, labels: np.ndarray) -> float:
-    candidates = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7]
+    candidates = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8]
     best_t, best_f1 = 0.5, 0.0
     for t in candidates:
         preds = (probs > t).astype(int)
@@ -520,13 +523,19 @@ def assign_time_step(geojson_path: str, yymm_arr: np.ndarray, raster_profile: di
     with open(geojson_path) as f:
         gj = json.load(f)
 
-    transform = raster_profile["transform"]
-    H, W      = yymm_arr.shape
+    transform  = raster_profile["transform"]
+    raster_crs = raster_profile["crs"]
+    H, W       = yymm_arr.shape
+
+    # GeoJSON geometries are in EPSG:4326; reproject to raster CRS before masking.
+    proj = Transformer.from_crs("EPSG:4326", raster_crs, always_xy=True)
 
     for feature in gj["features"]:
         try:
+            geom_4326   = shape(feature["geometry"])
+            geom_native = shapely_transform(proj.transform, geom_4326)
             mask = geometry_mask(
-                [feature["geometry"]],
+                [mapping(geom_native)],
                 transform=transform,
                 invert=True,
                 out_shape=(H, W),
@@ -576,6 +585,7 @@ def run_inference(model_path: str = "phase2_best.pt",
 
         probs_flat   = np.zeros(H * W, dtype=np.float32)
         valid_pixels = scaler.transform(pixels[valid_mask])
+        valid_pixels = np.clip(valid_pixels, -6, 6)   # guard OOD tiles (e.g. 33NTE)
         x_valid      = torch.tensor(valid_pixels, dtype=torch.float32)
         chunk        = 200_000
         probs_list   = []
@@ -612,7 +622,7 @@ def run_inference(model_path: str = "phase2_best.pt",
                 json.dump({"type": "FeatureCollection", "features": []}, f)
         else:
             try:
-                raster_to_geojson(pred_path, geojson_path)
+                raster_to_geojson(pred_path, geojson_path, min_area_ha=0.1)
                 assign_time_step(geojson_path, yymm_arr, aef_profile)
                 with open(geojson_path) as f:
                     gj = json.load(f)
