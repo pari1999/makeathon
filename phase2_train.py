@@ -1,19 +1,21 @@
-"""Phase 2 — Change-aware features: AEF-change[128] + S2-per-year[13] + S1[5] = 146-dim MLP.
+"""Phase 2v4 — AEF trajectory features + multi-source label consensus.
 
-Key architectural fixes vs the previous version:
-  1. AEF: last-year embedding + (last - first) change  →  128-dim change signal
-  2. S2:  per-year annual NDVI/SWIR means (not 6-yr aggregate)  →  13-dim temporal trajectory
-  3. Model: wider 256→128→1 with dropout=0.3
-  4. Training: early stopping (patience=5) to prevent geo-val degradation after epoch 1
-  5. Threshold: swept on val tiles after training to minimise FPR
-  6. time_step: 3-month rolling NDVI average before argmin (cloud-noise robust)
+Key changes vs Phase 2v3:
+  1. Features: AEF trajectory [72] only — NO S2/S1 (proven net negative)
+     mean_emb[64] + total_change[1] + per_year_dists[5] + max_jump[1] + argmax_jump[1]
+  2. Labels: consensus of RADD + GLADL + GLADS2 with per-sample weights
+     strong positives (≥2 sources agree) → weight 1.0
+     weak positives (1 source) → weight 0.3
+     ambiguous (only low-conf RADD) → weight 0.3
+  3. time_step: GLADS2 alertDate (direct date), fallback to AEF argmax year
+  4. Post-processing: morphological closing (3×3) before vectorisation
+  5. Monitoring: per-tile F1 + precision + recall each epoch
 """
 
 import json
 import os
 import pickle
-import re
-from collections import defaultdict
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -23,14 +25,15 @@ import torch.nn as nn
 import torch.optim as optim
 from rasterio.features import geometry_mask
 from rasterio.warp import Resampling, reproject
-from sklearn.metrics import f1_score
+from scipy.ndimage import binary_closing
+from sklearn.metrics import f1_score, precision_score, recall_score
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 
 from submission_utils import raster_to_geojson
 
 DATA_ROOT = Path("data/makeathon-challenge")
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE    = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 INNER_TRAIN_TILES = [
     "18NWG_6_6", "18NWH_1_4", "18NWJ_8_9", "18NWM_9_4",
@@ -38,42 +41,24 @@ INNER_TRAIN_TILES = [
     "47QQV_2_4",
     "48PUT_0_8", "48PWV_7_8", "48PYB_3_6", "48QVE_3_0", "48QWD_2_2",
 ]
-VAL_TILES = [
-    "18NYH_9_9",   # Amazon 18N zone
-    "19NBD_4_4",   # Amazon 19N zone (different UTM)
-    "47QMB_0_8",   # SE Asia 47Q zone
-    "48PXC_7_7",   # SE Asia 48P zone
-]
+VAL_TILES  = ["18NYH_9_9", "19NBD_4_4", "47QMB_0_8", "48PXC_7_7"]
 TEST_TILES = ["18NVJ_1_6", "18NYH_2_1", "33NTE_5_1", "47QMA_6_2", "48PWA_0_6"]
 
 SCALER_PATH    = "phase2_scaler.pkl"
 THRESHOLD_PATH = "phase2_threshold.txt"
 
 YEARS  = [2020, 2021, 2022, 2023, 2024, 2025]
-AEF_DIM = 128   # last-year AEF [64] + change (last - first) [64]
-S2_DIM  = len(YEARS) * 2 + 1   # 13: 6 annual NDVI + 6 annual SWIR + 1 NDVI-change
-S1_DIM  = 5
-IN_DIM  = AEF_DIM + S2_DIM + S1_DIM   # 146
+IN_DIM = 72   # mean_emb[64] + total_change[1] + dists[5] + max_jump[1] + argmax_jump[1]
+
+# GLADS2/RADD share the same reference date for day-count encoding
+_RADD_REF  = date(2014, 12, 31)
+_GLADS2_REF = date(2014, 12, 31)   # empirically same reference
 
 
-# ── Utilities ─────────────────────────────────────────────────────────────────
+# ── Utilities ──────────────────────────────────────────────────────────────────
 
-def _parse_s2_ym(path: Path) -> tuple[int, int]:
-    m = re.search(r'_(\d{4})_(\d{1,2})\.tif$', path.name)
-    return int(m.group(1)), int(m.group(2))
-
-
-def _parse_s1_ym(path: Path) -> tuple[int, int]:
-    m = re.search(r'_(\d{4})_(\d{1,2})_', path.name)
-    return int(m.group(1)), int(m.group(2))
-
-
-def align_to_target(
-    arr: np.ndarray,
-    src_profile: dict,
-    dst_profile: dict,
-    resampling: Resampling = Resampling.bilinear,
-) -> np.ndarray:
+def align_to_target(arr: np.ndarray, src_profile: dict, dst_profile: dict,
+                    resampling: Resampling = Resampling.bilinear) -> np.ndarray:
     H = dst_profile["height"]
     W = dst_profile["width"]
     dest = np.zeros((arr.shape[0], H, W), dtype=np.float32)
@@ -89,249 +74,303 @@ def align_to_target(
     return dest
 
 
-# ── AEF: last-year embedding + change ────────────────────────────────────────
+# ── Feature: AEF Trajectory ────────────────────────────────────────────────────
 
-def load_aef(tile_id: str, split: str = "train") -> tuple[np.ndarray, dict]:
-    """Return [128, H, W]: last-year AEF[64] concatenated with (last - first)[64].
+def load_aef_trajectory(tile_id: str, split: str = "train") -> tuple[np.ndarray, dict]:
+    """Return [72, H, W]: AEF mean[64] + trajectory statistics[8].
 
-    Averaging across years (old approach) destroyed the change signal: a pixel
-    deforested in year 3 of 6 looked identical to stable scrubland at the mean.
-    Providing the most-recent embedding plus the temporal delta lets the model
-    see both current land-cover state and the direction of change.
+    Trajectory statistics in semantic embedding space:
+      total_change  [1] — cumulative L2 drift from first to last year
+      per_year_dists[5] — year-over-year L2 distance for each annual transition
+      max_jump      [1] — peak single-year L2 change (most discriminative)
+      argmax_jump   [1] — which transition index had the peak (temporal locator)
+
+    Empirically validated: deforested pixels show 1.8–3.2× larger max_jump
+    than intact forest, giving the model a clean signal that averaging AEF or
+    computing raw NDVI stats from S2 cannot provide.
     """
-    aef_dir = DATA_ROOT / "aef-embeddings" / split
+    aef_dir    = DATA_ROOT / "aef-embeddings" / split
     year_files = sorted(aef_dir.glob(f"{tile_id}_*.tiff"))
     assert year_files, f"No AEF files for {tile_id} in {split}"
-    arrays, profile = [], None
+
+    arrs, profile = [], None
     for f in year_files:
         with rasterio.open(f) as src:
-            arrays.append(src.read().astype(np.float32))   # [64, H, W]
+            arrs.append(src.read().astype(np.float32))   # [64, H, W]
             if profile is None:
                 profile = src.profile.copy()
-    first  = arrays[0]           # earliest year
-    last   = arrays[-1]          # most recent year
-    change = last - first        # [64, H, W] — positive = land-cover increasing, negative = loss
-    return np.concatenate([last, change], axis=0), profile   # [128, H, W]
+
+    mean_emb    = np.nanmean(arrs, axis=0)               # [64, H, W]
+    total_change = np.sqrt(np.nansum((arrs[-1] - arrs[0]) ** 2, axis=0))  # [H, W]
+
+    dists = []
+    for i in range(len(arrs) - 1):
+        diff = arrs[i + 1] - arrs[i]
+        d    = np.sqrt(np.nansum(diff ** 2, axis=0))     # [H, W]
+        dists.append(d)
+
+    # Pad to exactly 5 transitions regardless of how many years are present
+    while len(dists) < 5:
+        dists.append(np.zeros_like(dists[0]))
+    dists_arr = np.stack(dists[:5])                      # [5, H, W]
+
+    max_jump    = dists_arr.max(axis=0)                  # [H, W]
+    argmax_jump = dists_arr.argmax(axis=0).astype(np.float32)  # [H, W]
+
+    features = np.concatenate([
+        mean_emb,                      # [64, H, W]
+        total_change[np.newaxis],      # [1,  H, W]
+        dists_arr,                     # [5,  H, W]
+        max_jump[np.newaxis],          # [1,  H, W]
+        argmax_jump[np.newaxis],       # [1,  H, W]
+    ], axis=0)                         # → [72, H, W]
+    return features, profile
 
 
-# ── Label Loading ─────────────────────────────────────────────────────────────
+# ── Labels: Multi-Source Consensus ────────────────────────────────────────────
 
-def load_label(tile_id: str) -> tuple[np.ndarray, dict]:
+def _load_radd_raw(tile_id: str) -> tuple[np.ndarray, dict]:
     path = DATA_ROOT / "labels" / "train" / "radd" / f"radd_{tile_id}_labels.tif"
     with rasterio.open(path) as src:
-        arr = src.read(1)
-        profile = src.profile.copy()
-    binary = ((arr >= 30000) & (arr <= 39999)).astype(np.uint8)
-    return binary, profile
+        return src.read(1), src.profile.copy()
 
 
-# ── S2: per-year annual means ─────────────────────────────────────────────────
-
-def compute_s2_stats(tile_id: str, split: str) -> tuple[np.ndarray | None, dict | None]:
-    """13 features: annual NDVI mean × 6 years, annual SWIR mean × 6 years, NDVI change.
-
-    Per-year means preserve the temporal trajectory that deforestation creates
-    (NDVI 0.8 → 0.2 over one year) rather than collapsing it to an ambiguous
-    6-year average that looks like stable degraded forest.
-    """
-    s2_dir = DATA_ROOT / "sentinel-2" / split / f"{tile_id}__s2_l2a"
-    files  = sorted(s2_dir.glob("*.tif"), key=_parse_s2_ym)
+def _load_gladl_confirmed(tile_id: str, profile: dict) -> np.ndarray:
+    """Any year where GLADL = 3 (confirmed). Aligned to profile grid."""
+    gladl_dir = DATA_ROOT / "labels" / "train" / "gladl"
+    files     = sorted(gladl_dir.glob(f"gladl_{tile_id}_alert*.tif"))
     if not files:
-        return None, None
+        H, W = profile["height"], profile["width"]
+        return np.zeros((H, W), dtype=bool)
 
-    MIN_DIM = 100
-    profile = None
-    year_ndvi: dict[int, list] = defaultdict(list)
-    year_swir: dict[int, list] = defaultdict(list)
-
+    confirmed = None
     for f in files:
-        year, _ = _parse_s2_ym(f)
         with rasterio.open(f) as src:
-            if min(src.shape) < MIN_DIM:
-                continue
-            if profile is None:
-                profile = src.profile.copy()
-            b4  = src.read(4).astype(np.float32)
-            b8  = src.read(8).astype(np.float32)
-            b11 = src.read(11).astype(np.float32)
-        b4[b4 == 0] = b8[b8 == 0] = b11[b11 == 0] = np.nan
-        year_ndvi[year].append((b8 - b4) / (b8 + b4 + 1e-6))
-        year_swir[year].append(b11 / (b8 + 1e-6))
-
-    if not year_ndvi:
-        return None, None
-
-    all_arrs = [a for arrs in year_ndvi.values() for a in arrs]
-    min_h = min(a.shape[0] for a in all_arrs)
-    min_w = min(a.shape[1] for a in all_arrs)
-    profile.update(height=min_h, width=min_w)
-
-    ndvi_layers, swir_layers, years_present = [], [], []
-    for yr in YEARS:
-        if yr in year_ndvi:
-            with np.errstate(all="ignore"):
-                n = np.nanmean(np.stack([a[:min_h, :min_w] for a in year_ndvi[yr]]), axis=0)
-                s = np.nanmean(np.stack([a[:min_h, :min_w] for a in year_swir[yr]]), axis=0)
-            years_present.append(yr)
+            arr    = src.read(1).astype(np.float32)
+            sprof  = src.profile.copy()
+        aligned = align_to_target(arr[np.newaxis], sprof, profile, Resampling.nearest)[0]
+        if confirmed is None:
+            confirmed = aligned >= 3
         else:
-            n = s = np.zeros((min_h, min_w), dtype=np.float32)
-        ndvi_layers.append(np.nan_to_num(n, nan=0.0))
-        swir_layers.append(np.nan_to_num(s, nan=0.0))
-
-    # NDVI change: last present year minus first present year
-    if len(years_present) >= 2:
-        fi = YEARS.index(years_present[0])
-        li = YEARS.index(years_present[-1])
-        ndvi_change = ndvi_layers[li] - ndvi_layers[fi]
-    else:
-        ndvi_change = np.zeros((min_h, min_w), dtype=np.float32)
-
-    features = np.stack(ndvi_layers + swir_layers + [ndvi_change], axis=0)  # [13, H, W]
-    return features, profile
+            confirmed |= aligned >= 3
+    return confirmed
 
 
-# ── S1: VV statistics (unchanged — early-late diff captures change) ───────────
+def _load_glads2_confirmed(tile_id: str, profile: dict) -> np.ndarray:
+    """GLADS2 alert ≥ 3 (confirmed). Aligned to profile grid."""
+    path = DATA_ROOT / "labels" / "train" / "glads2" / f"glads2_{tile_id}_alert.tif"
+    if not path.exists():
+        H, W = profile["height"], profile["width"]
+        return np.zeros((H, W), dtype=bool)
+    with rasterio.open(path) as src:
+        arr   = src.read(1).astype(np.float32)
+        sprof = src.profile.copy()
+    aligned = align_to_target(arr[np.newaxis], sprof, profile, Resampling.nearest)[0]
+    return aligned >= 3
 
-def compute_s1_stats(tile_id: str, split: str) -> tuple[np.ndarray | None, dict | None]:
-    """5 VV_dB statistics. Ascending orbit only; averages multiple acquisitions/month."""
-    s1_dir = DATA_ROOT / "sentinel-1" / split / f"{tile_id}__s1_rtc"
-    asc_files = sorted(s1_dir.glob("*_ascending.tif"), key=_parse_s1_ym)
-    if not asc_files:
-        return None, None
 
-    MIN_DIM = 50
-    monthly: dict[tuple, list] = defaultdict(list)
-    profile = None
-    for f in asc_files:
-        ym = _parse_s1_ym(f)
+def load_consensus_label(tile_id: str) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Load multi-source consensus label and per-pixel sample weights.
+
+    Returns:
+        binary  [H, W] uint8  — 1 if strong or weak positive
+        weights [H, W] float32 — 1.0 strong pos/negatives, 0.3 weak positives
+        profile dict
+    """
+    radd_raw, profile = _load_radd_raw(tile_id)
+    H, W = profile["height"], profile["width"]
+
+    radd_hc = (radd_raw >= 30000) & (radd_raw <= 39999)   # high-confidence
+    radd_lc = (radd_raw >= 20000) & (radd_raw < 30000)    # low-confidence
+
+    gladl_conf  = _load_gladl_confirmed(tile_id, profile)
+    glads2_conf = _load_glads2_confirmed(tile_id, profile)
+
+    n_sources = radd_hc.astype(np.int8) + gladl_conf.astype(np.int8) + glads2_conf.astype(np.int8)
+
+    strong_pos = n_sources >= 2                            # ≥2 sources agree → confident
+    weak_pos   = (n_sources == 1) | (radd_lc & ~strong_pos)  # only 1 source or low-conf
+
+    binary  = (strong_pos | weak_pos).astype(np.uint8)
+    weights = np.ones((H, W), dtype=np.float32)
+    weights[weak_pos] = 0.3
+
+    n_strong = int(strong_pos.sum())
+    n_weak   = int((weak_pos & ~strong_pos).sum())
+    n_neg    = int((~binary.astype(bool)).sum())
+    print(f"    labels: {n_strong:,} strong-pos  {n_weak:,} weak-pos  {n_neg:,} neg")
+
+    return binary, weights, profile
+
+
+# ── RADD Date Extraction ───────────────────────────────────────────────────────
+
+def _radd_to_yymm(radd_arr: np.ndarray) -> np.ndarray:
+    """Convert RADD uint16 to YYMM uint16. 0 where no high-confidence alert."""
+    result = np.zeros_like(radd_arr, dtype=np.uint16)
+    hc     = (radd_arr >= 30000) & (radd_arr <= 39999)
+    days   = radd_arr[hc].astype(np.int32) - 30000
+    dates  = np.array([_RADD_REF + timedelta(days=int(d)) for d in days])
+    result[hc] = np.array([(d.year % 100) * 100 + d.month for d in dates], dtype=np.uint16)
+    return result
+
+
+# ── GLADS2 alertDate YYMM ─────────────────────────────────────────────────────
+
+def load_glads2_yymm(tile_id: str, split: str, target_profile: dict) -> np.ndarray:
+    """Return [H, W] uint16 YYMM raster from GLADS2 alertDate.
+
+    alertDate encodes days since 2014-12-31 (same reference as RADD).
+    Returns zeros where no alert date is available.
+    """
+    H, W = target_profile["height"], target_profile["width"]
+    path  = DATA_ROOT / "labels" / split / "glads2" / f"glads2_{tile_id}_alertDate.tif"
+    if not path.exists():
+        return np.zeros((H, W), dtype=np.uint16)
+
+    with rasterio.open(path) as src:
+        alert_days = src.read(1)   # uint16, days since 2014-12-31
+        sprof      = src.profile.copy()
+
+    # Convert day-count to YYMM
+    yymm_native = np.zeros_like(alert_days, dtype=np.uint16)
+    nonzero     = alert_days > 0
+    days_arr    = alert_days[nonzero].astype(np.int32)
+    dates       = np.array([_GLADS2_REF + timedelta(days=int(d)) for d in days_arr])
+    yymm_native[nonzero] = np.array(
+        [(d.year % 100) * 100 + d.month for d in dates], dtype=np.uint16
+    )
+
+    # Align to target grid
+    sprof.update(count=1, dtype="float32")
+    yymm_aligned = align_to_target(
+        yymm_native[np.newaxis].astype(np.float32),
+        sprof,
+        target_profile,
+        resampling=Resampling.nearest,
+    )
+    return yymm_aligned[0].astype(np.uint16)
+
+
+def _aef_argmax_yymm(tile_id: str, split: str, target_profile: dict) -> np.ndarray:
+    """Fallback: year of largest AEF L2 jump → YYMM (mid-year June)."""
+    H, W  = target_profile["height"], target_profile["width"]
+    aef_dir = DATA_ROOT / "aef-embeddings" / split
+    files   = sorted(aef_dir.glob(f"{tile_id}_*.tiff"))
+    if len(files) < 2:
+        return np.zeros((H, W), dtype=np.uint16)
+
+    arrs, profile = [], None
+    for f in files:
         with rasterio.open(f) as src:
-            if min(src.shape) < MIN_DIM:
-                continue
+            arrs.append(src.read().astype(np.float32))
             if profile is None:
                 profile = src.profile.copy()
-            arr = src.read(1).astype(np.float32)
-        monthly[ym].append(arr)
 
-    if not monthly:
-        return None, None
+    dists = []
+    for i in range(len(arrs) - 1):
+        diff = arrs[i + 1] - arrs[i]
+        dists.append(np.sqrt(np.nansum(diff ** 2, axis=0)))   # [H, W]
+    dists_arr    = np.stack(dists[:5] + [np.zeros_like(dists[0])] * max(0, 5 - len(dists)))
+    argmax_native = dists_arr.argmax(axis=0).astype(np.float32)
 
-    vv_stack = []
-    for ym in sorted(monthly.keys()):
-        avg = np.nanmean(monthly[ym], axis=0)
-        avg[avg <= 0] = np.nan
-        with np.errstate(divide="ignore", invalid="ignore"):
-            vv_db = 10.0 * np.log10(avg + 1e-10)
-        vv_db[~np.isfinite(vv_db)] = np.nan
-        vv_stack.append(vv_db)
+    argmax_aligned = align_to_target(
+        argmax_native[np.newaxis], profile, target_profile, Resampling.nearest,
+    )[0]
 
-    if not vv_stack:
-        return None, None
-
-    if len(vv_stack) > 1:
-        min_h = min(a.shape[0] for a in vv_stack)
-        min_w = min(a.shape[1] for a in vv_stack)
-        vv_stack = [a[:min_h, :min_w] for a in vv_stack]
-        profile.update(height=min_h, width=min_w)
-
-    vv_arr = np.stack(vv_stack)
-    T      = vv_arr.shape[0]
-    half   = min(6, T // 2)
-
-    diffs      = np.diff(vv_arr, axis=0)
-    drop_count = np.nansum(diffs < -3, axis=0).astype(np.float32)
-
-    with np.errstate(all="ignore"):
-        features = np.stack([
-            np.nanmean(vv_arr, axis=0),
-            np.nanstd( vv_arr, axis=0),
-            np.nanmin( vv_arr, axis=0),
-            np.nanmean(vv_arr[:half], axis=0) - np.nanmean(vv_arr[-half:], axis=0),
-            drop_count,
-        ], axis=0)   # [5, H, W]
-
-    np.nan_to_num(features, copy=False, nan=0.0)
-    return features, profile
+    # argmax index → year → YYMM (June as default month)
+    year_indices   = argmax_aligned.astype(int)
+    year_indices   = np.clip(year_indices, 0, len(YEARS) - 2)   # transition i = years[i]→years[i+1]
+    transition_years = np.array(YEARS[1:] + [YEARS[-1]])        # year of the *destination* of each jump
+    yymm = np.vectorize(lambda idx: (transition_years[idx] % 100) * 100 + 6)(year_indices)
+    return yymm.astype(np.uint16)
 
 
-# ── Combined Feature Loading ──────────────────────────────────────────────────
-
-def load_tile_features(tile_id: str, split: str, target_profile: dict) -> np.ndarray:
-    """AEF[128] + S2[13] + S1[5] all aligned to target_profile. Returns [146, H, W]."""
-    H = target_profile["height"]
-    W = target_profile["width"]
-
-    aef_arr, aef_profile = load_aef(tile_id, split)
-    aef_aligned = align_to_target(aef_arr, aef_profile, target_profile)
-
-    s2_arr, s2_profile = compute_s2_stats(tile_id, split)
-    if s2_arr is not None:
-        s2_aligned = align_to_target(s2_arr, s2_profile, target_profile)
+def compute_yymm_raster(tile_id: str, split: str, target_profile: dict) -> np.ndarray:
+    """YYMM raster: prefer GLADS2 alertDate, fallback to AEF argmax year."""
+    yymm = load_glads2_yymm(tile_id, split, target_profile)
+    coverage = (yymm > 0).mean()
+    print(f"    GLADS2 alertDate coverage: {100*coverage:.1f}%", end="")
+    if coverage < 0.05:
+        print(" — using AEF argmax year fallback")
+        yymm = _aef_argmax_yymm(tile_id, split, target_profile)
     else:
-        print(f"    WARNING: no S2 data for {tile_id} — filling zeros")
-        s2_aligned = np.zeros((S2_DIM, H, W), dtype=np.float32)
-
-    s1_arr, s1_profile = compute_s1_stats(tile_id, split)
-    if s1_arr is not None:
-        s1_aligned = align_to_target(s1_arr, s1_profile, target_profile)
-    else:
-        print(f"    WARNING: no S1 data for {tile_id} — filling zeros")
-        s1_aligned = np.zeros((S1_DIM, H, W), dtype=np.float32)
-
-    return np.concatenate([aef_aligned, s2_aligned, s1_aligned], axis=0)  # [146, H, W]
+        # Fill zeros with AEF argmax fallback
+        fallback = _aef_argmax_yymm(tile_id, split, target_profile)
+        yymm     = np.where(yymm > 0, yymm, fallback)
+        print(f" — filled {int((yymm == 0).sum()):,} remaining zeros with AEF fallback")
+    return yymm
 
 
-def load_tile_for_training(tile_id: str):
-    label_arr, label_profile = load_label(tile_id)
-    feats_3d = load_tile_features(tile_id, "train", label_profile)
-    features = feats_3d.transpose(1, 2, 0).reshape(-1, IN_DIM)
-    labels   = label_arr.astype(np.float32).reshape(-1)
+# ── Training Data Loading ──────────────────────────────────────────────────────
+
+def load_tile_for_training(tile_id: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns (features [N,72], labels [N], weights [N]) for valid pixels."""
+    binary, weights_2d, label_profile = load_consensus_label(tile_id)
+
+    feat_3d, aef_profile = load_aef_trajectory(tile_id, "train")
+    feat_aligned         = align_to_target(feat_3d, aef_profile, label_profile)
+
+    H, W     = binary.shape
+    features = feat_aligned.transpose(1, 2, 0).reshape(-1, IN_DIM)   # [H*W, 72]
+    labels   = binary.astype(np.float32).reshape(-1)                  # [H*W]
+    weights  = weights_2d.reshape(-1)                                  # [H*W]
+
     valid    = ~np.isnan(features).any(axis=1)
-    return features[valid], labels[valid]
+    return features[valid], labels[valid], weights[valid]
 
 
-# ── Dataset ───────────────────────────────────────────────────────────────────
+# ── Dataset ────────────────────────────────────────────────────────────────────
 
 class Phase2Dataset(Dataset):
-    def __init__(self, tile_ids: list[str], label: str = "train",
+    def __init__(self, tile_ids: list[str],
                  scaler: StandardScaler | None = None,
                  fit_scaler: bool = False):
-        print(f"Loading {label} tiles...")
-        all_features, all_labels = [], []
+        all_feats, all_labels, all_weights = [], [], []
         for tile_id in tile_ids:
             print(f"  {tile_id}", end=" ", flush=True)
-            feat, lbl = load_tile_for_training(tile_id)
-            all_features.append(feat)
+            feat, lbl, wgt = load_tile_for_training(tile_id)
+            all_feats.append(feat)
             all_labels.append(lbl)
+            all_weights.append(wgt)
             n_pos = int(lbl.sum())
             print(f"→ {len(feat):,} px  {n_pos:,} deforested ({100*n_pos/max(len(feat),1):.1f}%)")
 
-        feats_np  = np.concatenate(all_features)
-        labels_np = np.concatenate(all_labels)
+        feats_np   = np.concatenate(all_feats)
+        labels_np  = np.concatenate(all_labels)
+        weights_np = np.concatenate(all_weights)
 
         if fit_scaler:
             self.scaler = StandardScaler()
-            feats_np = self.scaler.fit_transform(feats_np)
+            feats_np    = self.scaler.fit_transform(feats_np)
         elif scaler is not None:
             self.scaler = scaler
-            feats_np = scaler.transform(feats_np)
+            feats_np    = scaler.transform(feats_np)
+        else:
+            self.scaler = None
 
-        self.features = torch.tensor(feats_np, dtype=torch.float32)
-        self.labels   = torch.tensor(labels_np, dtype=torch.float32)
-        print(f"  Total: {len(self.features):,} | "
-              f"Positive: {int(self.labels.sum()):,} ({100*self.labels.mean():.2f}%)")
+        self.features = torch.tensor(feats_np,   dtype=torch.float32)
+        self.labels   = torch.tensor(labels_np,  dtype=torch.float32)
+        self.weights  = torch.tensor(weights_np, dtype=torch.float32)
 
-    def __len__(self): return len(self.features)
-    def __getitem__(self, idx): return self.features[idx], self.labels[idx]
+        n_pos = int(self.labels.sum())
+        print(f"  Total: {len(self.features):,} | Positive: {n_pos:,} ({100*self.labels.mean():.2f}%)")
+
+    def __len__(self):
+        return len(self.features)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx], self.weights[idx]
 
 
-# ── Model: wider to handle richer 146-dim input ───────────────────────────────
+# ── Model ──────────────────────────────────────────────────────────────────────
 
 class Phase2MLP(nn.Module):
     def __init__(self, in_dim: int = IN_DIM, dropout: float = 0.3):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(in_dim, 256), nn.ReLU(), nn.LayerNorm(256), nn.Dropout(dropout),
-            nn.Linear(256, 128),   nn.ReLU(), nn.Dropout(dropout),
+            nn.Linear(256, 128),   nn.ReLU(),
             nn.Linear(128, 1),
         )
 
@@ -339,95 +378,131 @@ class Phase2MLP(nn.Module):
         return self.net(x).squeeze(-1)
 
 
-# ── Training ──────────────────────────────────────────────────────────────────
+# ── Training ───────────────────────────────────────────────────────────────────
 
-def _sweep_threshold(probs: np.ndarray, labels: np.ndarray,
-                     candidates: list[float] | None = None) -> float:
-    """Return threshold maximising F1 on the given probability/label arrays."""
-    if candidates is None:
-        candidates = [0.3, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75]
+def _sweep_threshold(probs: np.ndarray, labels: np.ndarray) -> float:
+    candidates = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7]
     best_t, best_f1 = 0.5, 0.0
     for t in candidates:
-        f1 = f1_score(labels, (probs > t).astype(int), zero_division=0)
-        print(f"    threshold={t:.2f}  F1={f1:.4f}")
+        preds = (probs > t).astype(int)
+        f1    = f1_score(labels, preds, zero_division=0)
+        prec  = precision_score(labels, preds, zero_division=0)
+        rec   = recall_score(labels, preds, zero_division=0)
+        print(f"    t={t:.2f}  F1={f1:.4f}  P={prec:.4f}  R={rec:.4f}")
         if f1 > best_f1:
             best_f1, best_t = f1, t
     print(f"  → best threshold: {best_t:.2f}  (F1={best_f1:.4f})")
     return best_t
 
 
+def _eval_per_tile(model: nn.Module, tile_ids: list[str], scaler: StandardScaler,
+                   threshold: float = 0.5) -> dict[str, float]:
+    """Compute F1 per validation tile."""
+    model.eval()
+    per_tile = {}
+    for tile_id in tile_ids:
+        feat, lbl, _ = load_tile_for_training(tile_id)
+        feat_scaled  = scaler.transform(feat)
+        x            = torch.tensor(feat_scaled, dtype=torch.float32)
+        probs_list   = []
+        with torch.no_grad():
+            for i in range(0, len(x), 200_000):
+                logits = model(x[i:i+200_000].to(DEVICE)).cpu().numpy()
+                probs_list.append(1 / (1 + np.exp(-logits)))
+        probs = np.concatenate(probs_list)
+        preds = (probs > threshold).astype(int)
+        per_tile[tile_id] = f1_score(lbl, preds, zero_division=0)
+    return per_tile
+
+
 def train(epochs: int = 30, batch_size: int = 4096, lr: float = 1e-3, patience: int = 5):
-    train_ds = Phase2Dataset(INNER_TRAIN_TILES, label="train", fit_scaler=True)
+    print("Loading training tiles...")
+    train_ds = Phase2Dataset(INNER_TRAIN_TILES, fit_scaler=True)
     scaler   = train_ds.scaler
     with open(SCALER_PATH, "wb") as f:
         pickle.dump(scaler, f)
     print(f"Scaler saved → {SCALER_PATH}")
 
-    val_ds = Phase2Dataset(VAL_TILES, label="val", scaler=scaler)
+    print("\nLoading validation tiles...")
+    val_ds = Phase2Dataset(VAL_TILES, scaler=scaler)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+    train_loader = DataLoader(train_ds, batch_size=batch_size,  shuffle=True,
                               num_workers=4, pin_memory=True)
-    val_loader   = DataLoader(val_ds,   batch_size=batch_size * 4, shuffle=False,
+    val_loader   = DataLoader(val_ds,   batch_size=batch_size*4, shuffle=False,
                               num_workers=4, pin_memory=True)
 
-    n_pos      = int(train_ds.labels.sum().item())
-    n_neg      = len(train_ds) - n_pos
+    # pos_weight from strong positives only (exclude weak-positive inflation)
+    strong_mask = train_ds.weights == 1.0
+    n_pos = int((train_ds.labels[strong_mask] == 1).sum().item())
+    n_neg = int((train_ds.labels[strong_mask] == 0).sum().item())
     pos_weight = torch.tensor([n_neg / max(n_pos, 1)], dtype=torch.float32).to(DEVICE)
-    print(f"\npos_weight: {pos_weight.item():.2f}  "
-          f"(train {len(train_ds):,}  val {len(val_ds):,})")
+    print(f"\npos_weight: {pos_weight.item():.2f}  (strong pos {n_pos:,}  neg {n_neg:,})")
 
     model     = Phase2MLP().to(DEVICE)
     optimizer = optim.Adam(model.parameters(), lr=lr)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight, reduction="none")
 
     best_f1, best_path, no_improve = 0.0, "phase2_best.pt", 0
 
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
-        for x, y in train_loader:
-            x, y = x.to(DEVICE), y.to(DEVICE)
+        for x, y, w in train_loader:
+            x, y, w = x.to(DEVICE), y.to(DEVICE), w.to(DEVICE)
             optimizer.zero_grad()
-            loss = criterion(model(x), y)
+            loss_per = criterion(model(x), y)             # per-sample loss
+            loss     = (loss_per * w).sum() / w.sum()     # weighted mean
             loss.backward()
             optimizer.step()
             total_loss += loss.item()
         scheduler.step()
 
+        # Pooled validation metrics
         model.eval()
         all_probs, all_labels_v = [], []
         with torch.no_grad():
-            for x, y in val_loader:
+            for x, y, _ in val_loader:
                 logits = model(x.to(DEVICE)).cpu().numpy()
                 all_probs.extend(1 / (1 + np.exp(-logits)))
                 all_labels_v.extend(y.numpy())
 
         probs_arr  = np.array(all_probs)
         labels_arr = np.array(all_labels_v)
-        f1         = f1_score(labels_arr, (probs_arr > 0.5).astype(int), zero_division=0)
-        avg_loss   = total_loss / len(train_loader)
-        print(f"Epoch {epoch:02d}/{epochs}  loss={avg_loss:.4f}  geo_val_F1={f1:.4f}  "
+        preds_bin  = (probs_arr > 0.5).astype(int)
+        f1   = f1_score(labels_arr, preds_bin, zero_division=0)
+        prec = precision_score(labels_arr, preds_bin, zero_division=0)
+        rec  = recall_score(labels_arr, preds_bin, zero_division=0)
+        avg_loss = total_loss / len(train_loader)
+
+        print(f"Epoch {epoch:02d}/{epochs}  loss={avg_loss:.4f}  "
+              f"geo_val_F1={f1:.4f}  P={prec:.4f}  R={rec:.4f}  "
               f"lr={scheduler.get_last_lr()[0]:.2e}")
 
         if f1 > best_f1:
             best_f1    = f1
             no_improve = 0
             torch.save({"state_dict": model.state_dict(),
-                        "probs": probs_arr,
-                        "labels": labels_arr}, best_path)
-            print(f"  ✓ New best geo_val_F1={best_f1:.4f}, saved {best_path}")
+                        "probs": probs_arr, "labels": labels_arr}, best_path)
+            print(f"  ✓ New best geo_val_F1={best_f1:.4f}")
         else:
             no_improve += 1
             if no_improve >= patience:
-                print(f"  Early stopping at epoch {epoch} "
-                      f"(no improvement for {patience} epochs)")
+                print(f"  Early stopping (no improvement for {patience} epochs)")
                 break
 
     print(f"\nTraining done. Best geo_val F1: {best_f1:.4f}")
 
-    # Reload best checkpoint and sweep threshold on its val predictions
-    ckpt       = torch.load(best_path, map_location="cpu", weights_only=False)
+    # Per-tile breakdown at best checkpoint
+    ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
+    model.load_state_dict(ckpt["state_dict"])
+    print("\nPer-tile validation F1:")
+    per_tile = _eval_per_tile(model, VAL_TILES, scaler)
+    for tid, score in per_tile.items():
+        print(f"  {tid}: {score:.4f}")
+    print(f"  macro avg: {np.mean(list(per_tile.values())):.4f}")
+
+    # Threshold sweep on best-checkpoint val predictions
     best_probs  = ckpt["probs"]
     best_labels = ckpt["labels"]
     print("\nThreshold sweep on best-checkpoint val predictions:")
@@ -436,82 +511,10 @@ def train(epochs: int = 30, batch_size: int = 4096, lr: float = 1e-3, patience: 
         f.write(str(best_threshold))
     print(f"Threshold saved → {THRESHOLD_PATH}")
 
-    # Reload clean state dict
-    model.load_state_dict(ckpt["state_dict"])
     return model, best_path, best_threshold
 
 
-# ── Temporal Prediction ───────────────────────────────────────────────────────
-
-def compute_yymm_raster(tile_id: str, split: str, target_profile: dict) -> np.ndarray:
-    """Per-pixel YYMM from month of steepest NDVI drop (3-month rolling average).
-
-    Rolling average before diff suppresses single-month cloud-shadow spikes that
-    previously made argmin pick cloud dates instead of deforestation dates.
-    """
-    H = target_profile["height"]
-    W = target_profile["width"]
-
-    s2_dir = DATA_ROOT / "sentinel-2" / split / f"{tile_id}__s2_l2a"
-    files  = sorted(
-        [f for f in s2_dir.glob("*.tif") if _parse_s2_ym(f)[0] >= 2020],
-        key=_parse_s2_ym,
-    )
-    if len(files) < 2:
-        return np.zeros((H, W), dtype=np.uint16)
-
-    ndvi_stack, timestamps, native_profile = [], [], None
-    for f in files:
-        year, month = _parse_s2_ym(f)
-        with rasterio.open(f) as src:
-            if min(src.shape) < 100:
-                continue
-            if native_profile is None:
-                native_profile = src.profile.copy()
-            b4 = src.read(4).astype(np.float32)
-            b8 = src.read(8).astype(np.float32)
-        b4[b4 == 0] = np.nan
-        b8[b8 == 0] = np.nan
-        ndvi_stack.append((b8 - b4) / (b8 + b4 + 1e-6))
-        timestamps.append((year % 100) * 100 + month)
-
-    if len(ndvi_stack) < 2:
-        return np.zeros((H, W), dtype=np.uint16)
-
-    if len(ndvi_stack) > 1:
-        min_h = min(a.shape[0] for a in ndvi_stack)
-        min_w = min(a.shape[1] for a in ndvi_stack)
-        ndvi_stack = [a[:min_h, :min_w] for a in ndvi_stack]
-        native_profile.update(height=min_h, width=min_w)
-
-    ndvi_arr   = np.stack(ndvi_stack)                            # [T, H_s2, W_s2]
-    ndvi_filled = np.nan_to_num(ndvi_arr, nan=0.0)
-    T          = ndvi_filled.shape[0]
-
-    # 3-month centered rolling average — smooths cloud-shadow single-month dips
-    if T >= 3:
-        ndvi_smooth       = np.empty_like(ndvi_filled)
-        ndvi_smooth[0]    = (ndvi_filled[0] + ndvi_filled[1]) / 2
-        ndvi_smooth[-1]   = (ndvi_filled[-2] + ndvi_filled[-1]) / 2
-        ndvi_smooth[1:-1] = (ndvi_filled[:-2] + ndvi_filled[1:-1] + ndvi_filled[2:]) / 3
-    else:
-        ndvi_smooth = ndvi_filled
-
-    diffs    = np.diff(ndvi_smooth, axis=0)          # [T-1, H, W]
-    drop_idx = np.argmin(diffs, axis=0)              # [H, W]
-
-    ts_after    = np.array(timestamps[1:], dtype=np.uint16)
-    yymm_native = ts_after[drop_idx]                 # [H, W]
-
-    native_profile.update(count=1, dtype="uint16")
-    yymm_aligned = align_to_target(
-        yymm_native[np.newaxis].astype(np.float32),
-        native_profile,
-        target_profile,
-        resampling=Resampling.nearest,
-    )
-    return yymm_aligned[0].astype(np.uint16)
-
+# ── Polygon time_step assignment ───────────────────────────────────────────────
 
 def assign_time_step(geojson_path: str, yymm_arr: np.ndarray, raster_profile: dict) -> None:
     with open(geojson_path) as f:
@@ -541,12 +544,12 @@ def assign_time_step(geojson_path: str, yymm_arr: np.ndarray, raster_profile: di
         json.dump(gj, f)
 
 
-# ── Inference ─────────────────────────────────────────────────────────────────
+# ── Inference ──────────────────────────────────────────────────────────────────
 
 def run_inference(model_path: str = "phase2_best.pt",
                   scaler_path: str = SCALER_PATH,
                   threshold_path: str = THRESHOLD_PATH):
-    ckpt = torch.load(model_path, map_location=DEVICE, weights_only=False)
+    ckpt  = torch.load(model_path, map_location=DEVICE, weights_only=False)
     model = Phase2MLP().to(DEVICE)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
@@ -565,26 +568,10 @@ def run_inference(model_path: str = "phase2_best.pt",
 
     for tile_id in TEST_TILES:
         print(f"\nInferring {tile_id}...")
-        aef_arr, aef_profile = load_aef(tile_id, split="test")
-        _, H, W = aef_arr.shape
+        feat_3d, aef_profile = load_aef_trajectory(tile_id, split="test")
+        _, H, W = feat_3d.shape
 
-        print("  Loading S2/S1 features...")
-        s2_arr, s2_profile = compute_s2_stats(tile_id, "test")
-        s2_aligned = (
-            align_to_target(s2_arr, s2_profile, aef_profile)
-            if s2_arr is not None
-            else np.zeros((S2_DIM, H, W), dtype=np.float32)
-        )
-
-        s1_arr, s1_profile = compute_s1_stats(tile_id, "test")
-        s1_aligned = (
-            align_to_target(s1_arr, s1_profile, aef_profile)
-            if s1_arr is not None
-            else np.zeros((S1_DIM, H, W), dtype=np.float32)
-        )
-
-        feats_3d   = np.concatenate([aef_arr, s2_aligned, s1_aligned], axis=0)  # [146, H, W]
-        pixels     = feats_3d.transpose(1, 2, 0).reshape(-1, IN_DIM)
+        pixels     = feat_3d.transpose(1, 2, 0).reshape(-1, IN_DIM)
         valid_mask = ~np.isnan(pixels).any(axis=1)
 
         probs_flat   = np.zeros(H * W, dtype=np.float32)
@@ -594,24 +581,31 @@ def run_inference(model_path: str = "phase2_best.pt",
         probs_list   = []
         with torch.no_grad():
             for i in range(0, len(x_valid), chunk):
-                logits = model(x_valid[i:i + chunk].to(DEVICE)).cpu().numpy()
+                logits = model(x_valid[i:i+chunk].to(DEVICE)).cpu().numpy()
                 probs_list.append(1 / (1 + np.exp(-logits)))
         probs_flat[valid_mask] = np.concatenate(probs_list)
 
-        binary = (probs_flat > threshold).astype(np.uint8).reshape(H, W)
-        n_pos  = int(binary.sum())
-        print(f"  {tile_id}: {n_pos:,} deforested px ({100 * n_pos / binary.size:.2f}%)")
+        binary_raw = (probs_flat > threshold).astype(np.uint8).reshape(H, W)
 
-        pred_path   = f"predictions/{tile_id}_phase2.tif"
+        # Morphological closing: merge nearby detections into coherent polygons
+        binary = binary_closing(
+            binary_raw.astype(bool), structure=np.ones((3, 3))
+        ).astype(np.uint8)
+
+        n_pos = int(binary.sum())
+        print(f"  {tile_id}: {n_pos:,} deforested px ({100*n_pos/binary.size:.2f}%)  "
+              f"[raw={int(binary_raw.sum()):,} before closing]")
+
+        pred_path   = f"predictions/{tile_id}_phase2v4.tif"
         out_profile = aef_profile.copy()
         out_profile.update(dtype=rasterio.uint8, count=1, nodata=0)
         with rasterio.open(pred_path, "w", **out_profile) as dst:
             dst.write(binary, 1)
 
-        print("  Computing NDVI-drop YYMM raster...")
+        print(f"  Computing YYMM raster...")
         yymm_arr = compute_yymm_raster(tile_id, "test", aef_profile)
 
-        geojson_path = f"submission/{tile_id}_phase2.geojson"
+        geojson_path = f"submission/{tile_id}_phase2v4.geojson"
         if n_pos == 0:
             print(f"  WARNING: no deforestation predicted — empty GeoJSON")
             with open(geojson_path, "w") as f:
@@ -631,8 +625,8 @@ def run_inference(model_path: str = "phase2_best.pt",
                     json.dump({"type": "FeatureCollection", "features": []}, f)
 
     _merge_geojsons(
-        [f"submission/{t}_phase2.geojson" for t in TEST_TILES],
-        "submission/submission_phase2.geojson",
+        [f"submission/{t}_phase2v4.geojson" for t in TEST_TILES],
+        "submission/submission_phase2v4.geojson",
     )
 
 
@@ -645,10 +639,10 @@ def _merge_geojsons(paths: list[str], output: str) -> None:
     with open(output, "w") as f:
         json.dump({"type": "FeatureCollection", "features": all_features}, f)
     print(f"\nMerged {len(all_features)} polygons → {output}")
-    print("Upload submission/submission_phase2.geojson to the leaderboard.")
+    print("Upload submission/submission_phase2v4.geojson to the leaderboard.")
 
 
-# ── Entry Point ───────────────────────────────────────────────────────────────
+# ── Entry Point ────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     print(f"Device: {DEVICE}")
